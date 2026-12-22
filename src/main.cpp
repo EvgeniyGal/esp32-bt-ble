@@ -1,79 +1,447 @@
 #include <Arduino.h>
 #include <BLE.h>
+#include <DHT.h>
+#include <WebServer.h>
+#include <WiFi.h>
 
-// ESP32-C3 Super Mini: onboard LED is active-low on GPIO 8, BOOT button on GPIO 9.
-static constexpr int kLedPin = 8;
-static constexpr bool kLedActiveLow = true;
-static constexpr int kButtonPin = 9;
-static constexpr uint32_t kSendIntervalMs = 2000;
-static constexpr uint32_t kDebounceMs = 30;
+#include "secrets.h"
 
+// Wiring:
+//   RGB LED  GPIO0 = blue, GPIO1 = green, GPIO2 = red
+//   DHT11    GPIO3 = data
+static constexpr int kPinBlue = 0;
+static constexpr int kPinGreen = 1;
+static constexpr int kPinRed = 2;
+static constexpr int kDhtPin = 3;
+static constexpr bool kRgbCommonAnode = false;  // set true if the LED common pin is 3V3
+
+static constexpr uint32_t kSampleIntervalMs = 2000;
 static constexpr const char *kDeviceName = "ESP32-C3-BT";
 
-// Custom GATT service: one readable/notify characteristic with JSON telemetry.
-// nRF Connect shows a Read arrow and a Notify icon on this characteristic.
 static const BLEUUID kServiceUuid("7e0c0001-6b4a-4f1d-9c2e-1a2b3c4d5e6f");
 static const BLEUUID kStatusUuid("7e0c0002-6b4a-4f1d-9c2e-1a2b3c4d5e6f");
 
+static DHT dht(kDhtPin, DHT11);
+static WebServer server(80);
 static BLEServer bleServer;
 static BLECharacteristic statusChr;
 
-static bool buttonPressed = false;
-static bool lastRawPressed = false;
-static uint32_t lastDebounceMs = 0;
-static uint32_t lastSendMs = 0;
+static bool sensorOk = false;
+static float humidity = NAN;
+static float temperatureC = NAN;
+static bool manualLed = false;
+static uint8_t ledR = 0;
+static uint8_t ledG = 0;
+static uint8_t ledB = 0;
+static uint32_t lastSampleMs = 0;
 
-static void applyLed(bool on) {
-  digitalWrite(kLedPin, (on ^ kLedActiveLow) ? HIGH : LOW);
+static uint8_t pwmDuty(uint8_t value) {
+  return kRgbCommonAnode ? static_cast<uint8_t>(255 - value) : value;
 }
 
-static bool readButtonRaw() {
-  // BOOT / typical pull-up button: pressed = LOW.
-  return digitalRead(kButtonPin) == LOW;
+static void applyRgb(uint8_t r, uint8_t g, uint8_t b) {
+  ledR = r;
+  ledG = g;
+  ledB = b;
+  analogWrite(kPinRed, pwmDuty(r));
+  analogWrite(kPinGreen, pwmDuty(g));
+  analogWrite(kPinBlue, pwmDuty(b));
 }
 
-static void updateButton() {
-  const bool raw = readButtonRaw();
-  if (raw != lastRawPressed) {
-    lastRawPressed = raw;
-    lastDebounceMs = millis();
+static void hsvToRgb(float h, float s, float v, uint8_t &r, uint8_t &g, uint8_t &b) {
+  h = fmodf(h, 360.0f);
+  if (h < 0) {
+    h += 360.0f;
   }
-  if ((millis() - lastDebounceMs) >= kDebounceMs) {
-    buttonPressed = lastRawPressed;
-  }
-}
 
-static float readChipTempC() {
-  return temperatureRead();
-}
+  const float c = v * s;
+  const float x = c * (1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f));
+  const float m = v - c;
+  float rp = 0, gp = 0, bp = 0;
 
-static String buildTelemetryLine() {
-  const float tempC = readChipTempC();
-
-  String line;
-  line.reserve(64);
-  line += "{\"buttonPressed\":";
-  line += buttonPressed ? "true" : "false";
-  line += ",\"tempC\":";
-  if (isnan(tempC)) {
-    line += "null";
+  if (h < 60) {
+    rp = c;
+    gp = x;
+  } else if (h < 120) {
+    rp = x;
+    gp = c;
+  } else if (h < 180) {
+    gp = c;
+    bp = x;
+  } else if (h < 240) {
+    gp = x;
+    bp = c;
+  } else if (h < 300) {
+    rp = x;
+    bp = c;
   } else {
-    line += String(tempC, 1);
+    rp = c;
+    bp = x;
   }
-  line += '}';
-  return line;
+
+  r = static_cast<uint8_t>((rp + m) * 255.0f + 0.5f);
+  g = static_cast<uint8_t>((gp + m) * 255.0f + 0.5f);
+  b = static_cast<uint8_t>((bp + m) * 255.0f + 0.5f);
+}
+
+static void applyHumidityColor() {
+  if (!sensorOk) {
+    applyRgb(40, 40, 40);
+    return;
+  }
+
+  // Dry -> red, comfortable -> green, humid -> blue.
+  const float hue = constrain(humidity, 0.0f, 100.0f) * 2.4f;
+  uint8_t r = 0, g = 0, b = 0;
+  hsvToRgb(hue, 1.0f, 0.75f, r, g, b);
+  applyRgb(r, g, b);
+}
+
+static bool readSensor() {
+  const float h = dht.readHumidity();
+  const float t = dht.readTemperature();
+  if (isnan(h) || isnan(t)) {
+    sensorOk = false;
+    return false;
+  }
+
+  humidity = h;
+  temperatureC = t;
+  sensorOk = true;
+  return true;
+}
+
+static String jsonNumber(float value, uint8_t digits) {
+  if (isnan(value)) {
+    return "null";
+  }
+  return String(value, static_cast<unsigned int>(digits));
+}
+
+static String buildTelemetryJson() {
+  String json;
+  json.reserve(192);
+  json += '{';
+  json += "\"humidity\":";
+  json += sensorOk ? jsonNumber(humidity, 1) : "null";
+  json += ",\"tempC\":";
+  json += sensorOk ? jsonNumber(temperatureC, 1) : "null";
+  json += ",\"sensorOk\":";
+  json += sensorOk ? "true" : "false";
+  json += ",\"manualLed\":";
+  json += manualLed ? "true" : "false";
+  json += ",\"r\":";
+  json += ledR;
+  json += ",\"g\":";
+  json += ledG;
+  json += ",\"b\":";
+  json += ledB;
+  json += ",\"wifiConnected\":";
+  json += (WiFi.status() == WL_CONNECTED) ? "true" : "false";
+  json += ",\"ip\":\"";
+  json += WiFi.localIP().toString();
+  json += "\"}";
+  return json;
 }
 
 static void publishTelemetry() {
-  const String line = buildTelemetryLine();
-  Serial.println(line);
+  const String json = buildTelemetryJson();
+  Serial.println(json);
 
   if (statusChr) {
-    statusChr.setValue(line);
+    statusChr.setValue(json);
     if (statusChr.getSubscribedCount() > 0) {
       statusChr.notify();
     }
   }
+}
+
+static bool requireAuth() {
+  if (server.authenticate(AUTH_USER, AUTH_PASS)) {
+    return true;
+  }
+  server.requestAuthentication(BASIC_AUTH, "ESP32-C3", "Login required");
+  return false;
+}
+
+static const char kIndexHtml[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ESP32-C3 Climate</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --card: #1a2332;
+      --text: #e7ecf3;
+      --muted: #8b9bb4;
+      --accent: #3d8bfd;
+      --ok: #3dd68c;
+      --border: #2a3648;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: radial-gradient(1200px 600px at 10% -10%, #1b2a44, var(--bg));
+      color: var(--text);
+      min-height: 100vh;
+    }
+    main { max-width: 40rem; margin: 0 auto; padding: 1.25rem 1rem 2.5rem; }
+    h1 { font-size: 1.35rem; margin: 0 0 0.25rem; }
+    .sub { color: var(--muted); margin: 0 0 1.25rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 0.85rem;
+      padding: 1rem 1.1rem;
+      margin-bottom: 0.9rem;
+    }
+    h2 {
+      font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--muted); margin: 0 0 0.75rem;
+    }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+    .metric label { display: block; color: var(--muted); font-size: 0.75rem; }
+    .metric strong { font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+    .row { display: flex; gap: 0.65rem; flex-wrap: wrap; }
+    button, .switch {
+      border: 0; border-radius: 0.65rem; padding: 0.75rem 1rem;
+      font-weight: 600; cursor: pointer;
+    }
+    button { background: #243044; color: var(--text); flex: 1; }
+    button.active { background: var(--accent); color: #fff; }
+    .preview {
+      width: 2.4rem; height: 2.4rem; border-radius: 50%;
+      border: 2px solid #fff3; box-shadow: 0 0 16px #0006;
+    }
+    .led-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+    #wheelWrap { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; margin-top: 1rem; }
+    canvas { width: min(260px, 80vw); height: auto; touch-action: none; cursor: crosshair; }
+    .disabled { opacity: 0.45; pointer-events: none; }
+    footer { color: var(--muted); font-size: 0.8rem; }
+    @media (max-width: 420px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>ESP32-C3 climate</h1>
+    <p class="sub">DHT11 humidity and temperature, RGB LED by humidity or manual color.</p>
+
+    <section class="card">
+      <h2>Sensor</h2>
+      <div class="grid">
+        <div class="metric"><label>Humidity</label><strong id="humidity">…</strong></div>
+        <div class="metric"><label>Temperature</label><strong id="temp">…</strong></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="led-head">
+        <h2>RGB LED</h2>
+        <div id="preview" class="preview"></div>
+      </div>
+      <div class="row">
+        <button id="autoBtn" type="button">Humidity color</button>
+        <button id="manualBtn" type="button">Manual color</button>
+      </div>
+      <div id="wheelWrap" class="disabled">
+        <canvas id="wheel" width="260" height="260"></canvas>
+        <div id="rgbText">R 0 · G 0 · B 0</div>
+      </div>
+    </section>
+
+    <footer>Updated <span id="updated">—</span> · <span id="ip">no Wi-Fi</span></footer>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const canvas = $('wheel');
+    const ctx = canvas.getContext('2d');
+    let manual = false;
+    let dragging = false;
+    let lastSent = 0;
+
+    function drawWheel() {
+      const w = canvas.width, h = canvas.height;
+      const cx = w / 2, cy = h / 2, radius = w / 2 - 4;
+      const img = ctx.createImageData(w, h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const dx = x - cx, dy = y - cy;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          const i = (y * w + x) * 4;
+          if (dist > radius) { img.data[i + 3] = 0; continue; }
+          let hue = Math.atan2(dy, dx) * 180 / Math.PI;
+          if (hue < 0) hue += 360;
+          const sat = dist / radius;
+          const rgb = hsvToRgb(hue, sat, 1);
+          img.data[i] = rgb[0];
+          img.data[i + 1] = rgb[1];
+          img.data[i + 2] = rgb[2];
+          img.data[i + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    function hsvToRgb(h, s, v) {
+      const c = v * s;
+      const x = c * (1 - Math.abs((h / 60) % 2 - 1));
+      const m = v - c;
+      let r = 0, g = 0, b = 0;
+      if (h < 60) { r = c; g = x; }
+      else if (h < 120) { r = x; g = c; }
+      else if (h < 180) { g = c; b = x; }
+      else if (h < 240) { g = x; b = c; }
+      else if (h < 300) { r = x; b = c; }
+      else { r = c; b = x; }
+      return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+    }
+
+    function setPreview(r, g, b) {
+      $('preview').style.background = `rgb(${r},${g},${b})`;
+      $('rgbText').textContent = `R ${r} · G ${g} · B ${b}`;
+    }
+
+    function render(d) {
+      $('humidity').textContent = d.humidity == null ? 'n/a' : d.humidity.toFixed(1) + ' %';
+      $('temp').textContent = d.tempC == null ? 'n/a' : d.tempC.toFixed(1) + ' °C';
+      $('ip').textContent = d.ip || 'no Wi-Fi';
+      $('updated').textContent = new Date().toLocaleTimeString();
+      manual = !!d.manualLed;
+      $('autoBtn').classList.toggle('active', !manual);
+      $('manualBtn').classList.toggle('active', manual);
+      $('wheelWrap').classList.toggle('disabled', !manual);
+      setPreview(d.r, d.g, d.b);
+    }
+
+    async function refresh() {
+      const res = await fetch('/api/status');
+      render(await res.json());
+    }
+
+    async function setMode(nextManual) {
+      await fetch('/api/led?mode=' + (nextManual ? 'manual' : 'auto'));
+      await refresh();
+    }
+
+    async function sendColor(r, g, b) {
+      setPreview(r, g, b);
+      await fetch(`/api/led?mode=manual&r=${r}&g=${g}&b=${b}`);
+    }
+
+    function pickColor(ev) {
+      if (!manual) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+      const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+      const cx = canvas.width / 2, cy = canvas.height / 2;
+      const dx = x - cx, dy = y - cy;
+      const radius = canvas.width / 2 - 4;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > radius) return;
+      let hue = Math.atan2(dy, dx) * 180 / Math.PI;
+      if (hue < 0) hue += 360;
+      const rgb = hsvToRgb(hue, dist / radius, 1);
+      const now = Date.now();
+      if (now - lastSent > 80 || ev.type === 'pointerup') {
+        lastSent = now;
+        sendColor(rgb[0], rgb[1], rgb[2]);
+      } else {
+        setPreview(rgb[0], rgb[1], rgb[2]);
+      }
+    }
+
+    canvas.addEventListener('pointerdown', (ev) => {
+      dragging = true;
+      canvas.setPointerCapture(ev.pointerId);
+      pickColor(ev);
+    });
+    canvas.addEventListener('pointermove', (ev) => { if (dragging) pickColor(ev); });
+    canvas.addEventListener('pointerup', (ev) => { dragging = false; pickColor(ev); });
+
+    $('autoBtn').onclick = () => setMode(false);
+    $('manualBtn').onclick = () => setMode(true);
+    drawWheel();
+    refresh();
+    setInterval(refresh, 2000);
+  </script>
+</body>
+</html>
+)HTML";
+
+static void handleRoot() {
+  if (!requireAuth()) {
+    return;
+  }
+  server.send_P(200, "text/html; charset=utf-8", kIndexHtml);
+}
+
+static void handleStatus() {
+  if (!requireAuth()) {
+    return;
+  }
+  server.send(200, "application/json", buildTelemetryJson());
+}
+
+static uint8_t argByte(const char *name, uint8_t fallback) {
+  if (!server.hasArg(name)) {
+    return fallback;
+  }
+  const int value = server.arg(name).toInt();
+  if (value < 0) {
+    return 0;
+  }
+  if (value > 255) {
+    return 255;
+  }
+  return static_cast<uint8_t>(value);
+}
+
+static void handleLed() {
+  if (!requireAuth()) {
+    return;
+  }
+
+  if (server.hasArg("mode")) {
+    manualLed = server.arg("mode") == "manual";
+  }
+
+  if (manualLed) {
+    if (server.hasArg("r") || server.hasArg("g") || server.hasArg("b")) {
+      applyRgb(argByte("r", ledR), argByte("g", ledG), argByte("b", ledB));
+    }
+  } else {
+    applyHumidityColor();
+  }
+
+  server.send(200, "application/json", buildTelemetryJson());
+}
+
+static void handleNotFound() {
+  server.send(404, "text/plain", "Not found");
+}
+
+static void connectWiFi() {
+  Serial.printf("Connecting to Wi-Fi SSID: %s\n", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  const uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(400);
+    Serial.print('.');
+    if (millis() - start > 30000) {
+      Serial.println("\nWi-Fi timeout. Edit include/secrets.h and re-upload.");
+      return;
+    }
+  }
+
+  Serial.println();
+  Serial.print("Wi-Fi connected. Open http://");
+  Serial.println(WiFi.localIP());
 }
 
 static bool startBluetooth() {
@@ -114,8 +482,8 @@ static bool startBluetooth() {
     return false;
   }
 
-  statusChr.setDescription("Button and temperature");
-  statusChr.setValue(buildTelemetryLine());
+  statusChr.setDescription("DHT11 humidity and temperature");
+  statusChr.setValue(buildTelemetryJson());
 
   status = bleServer.start();
   if (!status) {
@@ -132,45 +500,65 @@ static bool startBluetooth() {
     return false;
   }
 
-  Serial.println("Bluetooth advertising.");
-  Serial.println("In nRF Connect open the custom service, then Read or Notify on");
-  Serial.println("characteristic \"Button and temperature\".");
+  Serial.println("Bluetooth advertising as ESP32-C3-BT");
   return true;
 }
 
-void setup() {
-  pinMode(kLedPin, OUTPUT);
-  applyLed(false);
+static void sampleAndPublish() {
+  readSensor();
+  if (!manualLed) {
+    applyHumidityColor();
+  }
+  publishTelemetry();
+}
 
-  pinMode(kButtonPin, INPUT_PULLUP);
-  lastRawPressed = readButtonRaw();
-  buttonPressed = lastRawPressed;
-  lastDebounceMs = millis();
+void setup() {
+  pinMode(kPinRed, OUTPUT);
+  pinMode(kPinGreen, OUTPUT);
+  pinMode(kPinBlue, OUTPUT);
+  applyRgb(0, 0, 0);
 
   Serial.begin(115200);
   delay(1500);
   Serial.println();
-  Serial.println("ESP32-C3 Super Mini — BLE button + temperature");
-  Serial.println("Button: onboard BOOT (GPIO 9). Hold is pressed, release is idle.");
+  Serial.println("ESP32-C3 Super Mini — DHT11 + RGB LED");
+  Serial.println("RGB: GPIO0=blue, GPIO1=green, GPIO2=red. DHT11 data: GPIO3.");
 
+  dht.begin();
+  delay(1500);  // DHT11 needs time after power-up
+  dht.readHumidity();
+  dht.readTemperature();
+  delay(2000);  // discard the first unstable DHT11 sample
+
+  connectWiFi();
   if (!startBluetooth()) {
-    Serial.println("Bluetooth did not start. Reset the board and try again.");
-    while (true) {
-      delay(1000);
-    }
+    Serial.println("Bluetooth did not start. Continuing with USB serial and Wi-Fi.");
   }
 
-  lastSendMs = millis() - kSendIntervalMs;
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/led", HTTP_GET, handleLed);
+  server.onNotFound(handleNotFound);
+  server.begin();
+  Serial.println("HTTP server started on port 80");
+
+  sampleAndPublish();
+  lastSampleMs = millis();
 }
 
 void loop() {
-  updateButton();
-  applyLed(bleServer && bleServer.getConnectedCount() > 0);
+  server.handleClient();
 
-  if ((millis() - lastSendMs) >= kSendIntervalMs) {
-    lastSendMs = millis();
-    publishTelemetry();
+  if ((millis() - lastSampleMs) >= kSampleIntervalMs) {
+    lastSampleMs = millis();
+    sampleAndPublish();
   }
 
-  delay(10);
+  static uint32_t lastWifiTryMs = 0;
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiTryMs > 5000) {
+    lastWifiTryMs = millis();
+    Serial.println("Wi-Fi lost, reconnecting...");
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
 }
