@@ -1,19 +1,38 @@
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include <Arduino.h>
 #include <BLE.h>
 #include <DHT.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <Wire.h>
+#include <math.h>
 
 #include "secrets.h"
 
 // Wiring:
-//   RGB LED  GPIO0 = blue, GPIO1 = green, GPIO2 = red
-//   DHT11    GPIO3 = data
+//   RGB LED        GPIO0 = blue, GPIO1 = green, GPIO2 = red
+//   DHT11          GPIO3 = data
+//   Touch button   GPIO4 = HIGH when pressed
+//   OLED JMD0.96D-1 (SSD1306 I2C): SDA = GPIO9, SCL = GPIO8
+//   If the module is wired the other way, firmware retries swapped pins.
+//   DAC output     GPIO10 -> 1 kOhm -> connector, 100 nF from connector to GND
 static constexpr int kPinBlue = 0;
 static constexpr int kPinGreen = 1;
 static constexpr int kPinRed = 2;
 static constexpr int kDhtPin = 3;
+static constexpr int kTouchPin = 4;
+static constexpr int kOledSda = 9;
+static constexpr int kOledScl = 8;
+static constexpr int kDacPin = 10;
 static constexpr bool kRgbCommonAnode = false;  // set true if the LED common pin is 3V3
+
+static constexpr int kOledWidth = 128;
+static constexpr int kOledHeight = 64;
+static constexpr uint32_t kDacSampleHz = 20000;
+static constexpr uint32_t kDacPwmHz = 80000;
+static constexpr uint8_t kDacPwmBits = 8;
+static constexpr uint32_t kTouchDebounceMs = 40;
 
 static constexpr uint32_t kSampleIntervalMs = 2000;
 static constexpr const char *kDeviceName = "ESP32-C3-BT";
@@ -25,6 +44,22 @@ static DHT dht(kDhtPin, DHT11);
 static WebServer server(80);
 static BLEServer bleServer;
 static BLECharacteristic statusChr;
+static Adafruit_SSD1306 display(kOledWidth, kOledHeight, &Wire, -1);
+
+enum WaveShape : uint8_t { kWaveSine = 0, kWaveSaw = 1, kWaveTriangle = 2 };
+
+struct WaveMode {
+  WaveShape shape;
+  uint16_t freqHz;
+  const char *name;
+};
+
+static const WaveMode kWaveModes[] = {
+    {kWaveSine, 20, "SINE"},     {kWaveSine, 50, "SINE"},     {kWaveSine, 100, "SINE"},
+    {kWaveSaw, 20, "SAW"},       {kWaveSaw, 50, "SAW"},       {kWaveSaw, 100, "SAW"},
+    {kWaveTriangle, 20, "TRI"},  {kWaveTriangle, 50, "TRI"},  {kWaveTriangle, 100, "TRI"},
+};
+static constexpr uint8_t kWaveModeCount = sizeof(kWaveModes) / sizeof(kWaveModes[0]);
 
 static bool sensorOk = false;
 static float humidity = NAN;
@@ -34,6 +69,18 @@ static uint8_t ledR = 0;
 static uint8_t ledG = 0;
 static uint8_t ledB = 0;
 static uint32_t lastSampleMs = 0;
+static bool displayOk = false;
+static uint8_t oledAddr = 0x3C;
+static uint8_t waveModeIndex = 0;
+static bool touchStable = false;
+static bool lastTouchRaw = false;
+static uint32_t lastTouchChangeMs = 0;
+
+static uint8_t sineTable[256];
+static hw_timer_t *dacTimer = nullptr;
+static volatile uint32_t dacPhase = 0;
+static volatile uint32_t dacPhaseInc = 0;
+static volatile uint8_t dacShape = kWaveSine;
 
 static uint8_t pwmDuty(uint8_t value) {
   return kRgbCommonAnode ? static_cast<uint8_t>(255 - value) : value;
@@ -140,8 +187,176 @@ static String buildTelemetryJson() {
   json += (WiFi.status() == WL_CONNECTED) ? "true" : "false";
   json += ",\"ip\":\"";
   json += WiFi.localIP().toString();
-  json += "\"}";
+  json += "\",\"wave\":\"";
+  json += kWaveModes[waveModeIndex].name;
+  json += "\",\"waveHz\":";
+  json += kWaveModes[waveModeIndex].freqHz;
+  json += "}";
   return json;
+}
+
+static uint8_t IRAM_ATTR waveformSample(uint8_t shape, uint32_t phase) {
+  const uint8_t x = static_cast<uint8_t>(phase >> 24);
+  if (shape == kWaveSaw) {
+    return x;
+  }
+  if (shape == kWaveTriangle) {
+    return (x < 128) ? static_cast<uint8_t>(x * 2) : static_cast<uint8_t>((255 - x) * 2);
+  }
+  return sineTable[x];
+}
+
+static void ARDUINO_ISR_ATTR onDacTimer() {
+  dacPhase += dacPhaseInc;
+  const uint8_t sample = waveformSample(dacShape, dacPhase);
+  ledcWrite(kDacPin, sample);
+}
+
+static void applyWaveMode(uint8_t index) {
+  waveModeIndex = index % kWaveModeCount;
+  const WaveMode &mode = kWaveModes[waveModeIndex];
+  dacShape = mode.shape;
+  dacPhaseInc = static_cast<uint32_t>((static_cast<uint64_t>(mode.freqHz) << 32) / kDacSampleHz);
+  dacPhase = 0;
+}
+
+static void nextWaveMode() {
+  applyWaveMode(waveModeIndex + 1);
+}
+
+static bool readTouchRaw() {
+  return digitalRead(kTouchPin) == HIGH;
+}
+
+static bool touchPressedEvent() {
+  const bool raw = readTouchRaw();
+  if (raw != lastTouchRaw) {
+    lastTouchRaw = raw;
+    lastTouchChangeMs = millis();
+  }
+  if ((millis() - lastTouchChangeMs) < kTouchDebounceMs) {
+    return false;
+  }
+  if (raw && !touchStable) {
+    touchStable = true;
+    return true;
+  }
+  if (!raw && touchStable) {
+    touchStable = false;
+  }
+  return false;
+}
+
+static void updateDisplay() {
+  if (!displayOk) {
+    return;
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("DHT11 sensor");
+
+  display.setTextSize(2);
+  display.setCursor(0, 16);
+  if (sensorOk) {
+    display.printf("%.1f C", temperatureC);
+  } else {
+    display.print("--.- C");
+  }
+
+  display.setCursor(0, 36);
+  if (sensorOk) {
+    display.printf("%.1f %%", humidity);
+  } else {
+    display.print("--.- %");
+  }
+
+  display.setTextSize(1);
+  display.setCursor(0, 56);
+  display.printf("%s %u Hz", kWaveModes[waveModeIndex].name, kWaveModes[waveModeIndex].freqHz);
+  display.display();
+}
+
+static uint8_t scanOledAddress() {
+  uint8_t found = 0;
+  Serial.print("I2C scan:");
+  for (uint8_t addr = 1; addr < 127; ++addr) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf(" 0x%02X", addr);
+      if (addr == 0x3C || addr == 0x3D) {
+        found = addr;
+      }
+    }
+  }
+  if (!found) {
+    Serial.print(" none");
+  }
+  Serial.println();
+  return found;
+}
+
+static bool tryStartDisplay(int sda, int scl) {
+  Wire.end();
+  Wire.begin(sda, scl);
+  Wire.setClock(100000);
+  delay(50);
+
+  const uint8_t addr = scanOledAddress();
+  if (!addr) {
+    return false;
+  }
+  if (!display.begin(SSD1306_SWITCHCAPVCC, addr)) {
+    Serial.printf("SSD1306 begin failed at 0x%02X\n", addr);
+    return false;
+  }
+
+  oledAddr = addr;
+  displayOk = true;
+  display.clearDisplay();
+  display.display();
+  Serial.printf("OLED ready at I2C 0x%02X (SDA GPIO%d, SCL GPIO%d)\n", addr, sda, scl);
+  return true;
+}
+
+static bool startDisplay() {
+  if (tryStartDisplay(kOledSda, kOledScl)) {
+    return true;
+  }
+
+  Serial.println("Retrying OLED with SDA/SCL swapped...");
+  if (tryStartDisplay(kOledScl, kOledSda)) {
+    return true;
+  }
+
+  Serial.println("OLED not found. Check VCC/GND and SDA/SCL on GPIO8/GPIO9.");
+  return false;
+}
+
+static bool startDac() {
+  for (int i = 0; i < 256; ++i) {
+    const float s = sinf(2.0f * PI * static_cast<float>(i) / 256.0f);
+    sineTable[i] = static_cast<uint8_t>(128.0f + 127.0f * s + 0.5f);
+  }
+
+  if (!ledcAttach(kDacPin, kDacPwmHz, kDacPwmBits)) {
+    Serial.println("DAC PWM attach failed on GPIO10");
+    return false;
+  }
+  ledcWrite(kDacPin, 0);
+
+  dacTimer = timerBegin(1000000);
+  if (!dacTimer) {
+    Serial.println("DAC timer start failed");
+    return false;
+  }
+  timerAttachInterrupt(dacTimer, &onDacTimer);
+  timerAlarm(dacTimer, 1000000 / kDacSampleHz, true, 0);
+  applyWaveMode(0);
+  Serial.println("PWM DAC running on GPIO10. Use RC: 1 kOhm + 100 nF.");
+  return true;
 }
 
 static void publishTelemetry() {
@@ -510,6 +725,7 @@ static void sampleAndPublish() {
     applyHumidityColor();
   }
   publishTelemetry();
+  updateDisplay();
 }
 
 void setup() {
@@ -521,14 +737,24 @@ void setup() {
   Serial.begin(115200);
   delay(1500);
   Serial.println();
-  Serial.println("ESP32-C3 Super Mini — DHT11 + RGB LED");
-  Serial.println("RGB: GPIO0=blue, GPIO1=green, GPIO2=red. DHT11 data: GPIO3.");
+  Serial.println("ESP32-C3 Super Mini — DHT11 + RGB + OLED + DAC");
+  Serial.println("RGB: GPIO0/1/2. DHT11: GPIO3. Touch: GPIO4. OLED SDA/SCL: GPIO9/8. DAC: GPIO10.");
+
+  pinMode(kTouchPin, INPUT_PULLDOWN);
+  lastTouchRaw = readTouchRaw();
+  touchStable = lastTouchRaw;
+  lastTouchChangeMs = millis();
 
   dht.begin();
   delay(1500);  // DHT11 needs time after power-up
   dht.readHumidity();
   dht.readTemperature();
   delay(2000);  // discard the first unstable DHT11 sample
+
+  startDisplay();
+  startDac();
+  readSensor();
+  updateDisplay();
 
   connectWiFi();
   if (!startBluetooth()) {
@@ -548,6 +774,14 @@ void setup() {
 
 void loop() {
   server.handleClient();
+
+  if (touchPressedEvent()) {
+    nextWaveMode();
+    readSensor();
+    updateDisplay();
+    Serial.printf("Touch: %s %u Hz, T=%.1f C, H=%.1f %%\n", kWaveModes[waveModeIndex].name,
+                  kWaveModes[waveModeIndex].freqHz, temperatureC, humidity);
+  }
 
   if ((millis() - lastSampleMs) >= kSampleIntervalMs) {
     lastSampleMs = millis();
